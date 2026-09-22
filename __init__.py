@@ -23,6 +23,12 @@ WHAT IT DOES:
   `memory` writes are NOT touched — AutoMem stays write-explicit (no global
   auto-capture), exactly as intended.
 
+  Duplicates are not stored twice: before POSTing, the content is looked up in
+  AutoMem and an identical valid memory has its `last_accessed` refreshed
+  instead. Without that guard the review re-emits long-lived MEMORY.md lines
+  every session and each one landed as a new row (observed: one line stored
+  27×). The lookup is fail-open — if recall errors, the write still goes through.
+
 CONFIGURATION (environment variables):
   AUTOMEM_API_URL      AutoMem base URL          (default http://127.0.0.1:8001)
   AUTOMEM_API_KEY      AutoMem bearer token      (required for bridge mode)
@@ -48,11 +54,18 @@ import json
 import logging
 import os
 import urllib.error
+import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
 
 _BRIDGE_TAGS = ["automem", "self-improvement", "memory-md-sync"]
+
+# Content already stored by this process: the vector index lags a fresh store by
+# seconds, so a re-emitted line inside one run would slip past the recall lookup.
+# ponytail: process-local only; the recall lookup covers cross-session duplicates.
+_STORED: set[str] = set()
 
 _ENDPOINT = (os.environ.get("AUTOMEM_API_URL") or "http://127.0.0.1:8001").rstrip("/")
 _API_KEY = os.environ.get("AUTOMEM_API_KEY") or os.environ.get("AUTOMEM_API_TOKEN") or ""
@@ -123,9 +136,63 @@ def _extract_memory_contents(review_messages: list) -> list[tuple[str, str]]:
     return out
 
 
+def _norm(text: object) -> str:
+    return " ".join(str(text or "").split()).casefold()
+
+
+def _existing_id(content: str) -> str | None:
+    """Id of an existing valid memory with the same content, else None."""
+    params = urllib.parse.urlencode({"query": content[:300], "limit": 10})
+    req = urllib.request.Request(
+        f"{_ENDPOINT}/recall?{params}",
+        headers={"Authorization": f"Bearer {_API_KEY}"},
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        data = json.load(resp)
+    target = _norm(content)
+    for row in data.get("results") or []:
+        mem = row.get("memory") or {}
+        if _norm(mem.get("content")) == target:
+            # The recall API puts the id at row level; `memory` carries no id.
+            return row.get("id") or mem.get("id") or ""
+    # ponytail: literal match only — the review re-emits whole MEMORY.md lines
+    # verbatim. Switch to a recall-score threshold if reformulated near-dupes appear.
+    return None
+
+
+def _touch(memory_id: str) -> None:
+    payload = json.dumps({"last_accessed": datetime.now(timezone.utc).isoformat()}).encode("utf-8")
+    req = urllib.request.Request(
+        f"{_ENDPOINT}/memory/{memory_id}",
+        data=payload,
+        method="PATCH",
+        headers={"Authorization": f"Bearer {_API_KEY}", "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        resp.read()
+
+
 def _store_automem(content: str, target: str) -> bool:
     if not content or not _API_KEY:
         return False
+    key = _norm(content)
+    if key in _STORED:
+        _dbg(f"SKIP already stored this run content={content[:80]}")
+        return True
+    try:
+        existing = _existing_id(content)
+    except Exception as exc:  # fail-open: a lookup failure must not drop the write
+        existing = None
+        _dbg(f"DEDUP lookup error: {exc}")
+    if existing is not None:
+        if existing:
+            try:
+                _touch(existing)
+            except Exception as exc:
+                _dbg(f"DEDUP touch failed id={existing}: {exc}")
+        _STORED.add(key)
+        _dbg(f"SKIP duplicate id={existing or '?'} content={content[:80]}")
+        return True
     payload = json.dumps({
         "content": content,
         "tags": _BRIDGE_TAGS + ([target] if target == "user" else []),
@@ -143,6 +210,8 @@ def _store_automem(content: str, target: str) -> bool:
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
             ok = 200 <= resp.status < 300
+            if ok:
+                _STORED.add(key)
             _dbg(f"STORE {'ok' if ok else 'FAIL'} status={resp.status} content={content[:80]}")
             return ok
     except urllib.error.URLError as exc:

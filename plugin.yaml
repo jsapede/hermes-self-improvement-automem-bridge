@@ -1,5 +1,5 @@
 name: self-improvement
-version: "0.1.0"
+version: "0.2.0"
 description: Routes Hermes background self-improvement review memory writes into AutoMem via a monkey-patch of background_review.summarize_background_review_actions.
 author: Jimmy Sapede
 kind: standalone
