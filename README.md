@@ -74,7 +74,7 @@ wherever the Hermes gateway's process environment is sourced — typically
 
 ```bash
 # ~/.hermes/.env
-AUTOMEM_API_URL=http://192.168.0.55:8001     # AutoMem base URL
+AUTOMEM_API_URL=http://192.168.0.52:18001     # AutoMem base URL
 AUTOMEM_API_KEY=your_token_here               # AutoMem bearer token (required for bridge mode)
 AUTOMEM_BRIDGE_MODE=bridge                     # "observe" (log only) | "bridge" (write to AutoMem)
 # AUTOMEM_BRIDGE_LOG=/tmp/self_improvement_bridge.log   # optional debug log path
@@ -116,7 +116,7 @@ After restart, check the debug log:
 cat /tmp/self_improvement_bridge.log
 # Expected (bridge mode):
 #   REGISTER called
-#   HEALTH endpoint=http://192.168.0.55:8001 status=200 ok
+#   HEALTH endpoint=http://192.168.0.52:18001 status=200 ok
 #   PATCHED summarize_background_review_actions (mode=bridge endpoint_healthy=True)
 ```
 
@@ -133,7 +133,7 @@ content but writes nothing to AutoMem. Once you confirm the captures look right
 In `bridge` mode, after a review fires (every `memory.nudge_interval` turns, default 10), the log shows:
 
 ```
-HEALTH endpoint=http://192.168.0.55:8001 status=200 ok
+HEALTH endpoint=http://192.168.0.52:18001 status=200 ok
 PATCHED summarize_background_review_actions (mode=bridge endpoint_healthy=True)
 STORE ok status=201 content=...
 BRIDGE summary mode=bridge captured=N stored=M failed=K
@@ -142,7 +142,7 @@ BRIDGE summary mode=bridge captured=N stored=M failed=K
 Confirm with a recall:
 
 ```bash
-curl -s "http://192.168.0.55:8001/recall?limit=3&query=self-improvement" \
+curl -s "http://192.168.0.52:18001/recall?limit=3&query=self-improvement" \
   -H "Authorization: Bearer $AUTOMEM_API_KEY"
 ```
 

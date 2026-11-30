@@ -62,6 +62,12 @@ logger = logging.getLogger(__name__)
 
 _BRIDGE_TAGS = ["automem", "self-improvement", "memory-md-sync"]
 
+# Importance par cible : les préférences utilisateur (0.75) passent au-dessus du seuil
+# de protection d'archivage (0.7) et ne décroissent plus ; les autres lignes (0.6)
+# restent soumises au decay mais avec un plancher de pertinence plus haut que le
+# défaut 0.5. Mesuré le 09/11/2026 : 2 011 souvenirs au défaut 0.4/0.5, sans poids.
+_IMPORTANCE = {"user": 0.75, "memory": 0.6}
+
 # Content already stored by this process: the vector index lags a fresh store by
 # seconds, so a re-emitted line inside one run would slip past the recall lookup.
 # ponytail: process-local only; the recall lookup covers cross-session duplicates.
@@ -107,9 +113,12 @@ def _health_check() -> bool:
         return False
 
 
-def _extract_memory_contents(review_messages: list) -> list[tuple[str, str]]:
-    """Extract (content, target) from the review's memory add/replace calls."""
-    out: list[tuple[str, str]] = []
+def _extract_memory_contents(review_messages: list) -> list[tuple[str, str, str]]:
+    """Extract (content, target, old_text) from the review's memory add/replace calls.
+
+    ``old_text`` n'est renseigné que pour un ``replace`` : c'est le fragment
+    remplacé, utilisé pour invalider l'ancien souvenir dans AutoMem."""
+    out: list[tuple[str, str, str]] = []
     for msg in review_messages or []:
         if not isinstance(msg, dict) or msg.get("role") != "assistant":
             continue
@@ -124,15 +133,17 @@ def _extract_memory_contents(review_messages: list) -> list[tuple[str, str]]:
             target = str(args.get("target") or "memory")
             action = (args.get("action") or "").lower()
             content = args.get("content") or args.get("new_text") or ""
+            old = args.get("old_text") or ""
             if action in ("add", "replace") and content:
-                out.append((content, target))
+                out.append((content, target, old if action == "replace" else ""))
             for op in args.get("operations") or []:
                 if not isinstance(op, dict):
                     continue
                 a = (op.get("action") or "").lower()
                 c = op.get("content") or op.get("new_text") or ""
+                o = op.get("old_text") or ""
                 if a in ("add", "replace") and c:
-                    out.append((c, target))
+                    out.append((c, target, o if a == "replace" else ""))
     return out
 
 
@@ -172,6 +183,44 @@ def _touch(memory_id: str) -> None:
         resp.read()
 
 
+def _invalidate(old_text: str) -> bool:
+    """Marque comme expiré le souvenir AutoMem remplacé par un `replace` de MEMORY.md.
+
+    Sans cela, une ligne réécrite laisse l'ancienne version active : deux faits
+    contradictoires coexistent et le recall peut renvoyer le périmé. `t_invalid`
+    dans le passé fait exclure le souvenir du recall (« expired ») sans le détruire.
+    """
+    target = _norm(old_text)
+    if not target:
+        return False
+    params = urllib.parse.urlencode({"query": old_text[:300], "limit": 5})
+    req = urllib.request.Request(
+        f"{_ENDPOINT}/recall?{params}",
+        headers={"Authorization": f"Bearer {_API_KEY}"},
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        data = json.load(resp)
+    for row in data.get("results") or []:
+        mem = row.get("memory") or {}
+        if target not in _norm(mem.get("content")):
+            continue
+        mid = row.get("id") or mem.get("id")
+        if not mid:
+            continue
+        payload = json.dumps({"t_invalid": datetime.now(timezone.utc).isoformat()}).encode("utf-8")
+        patch = urllib.request.Request(
+            f"{_ENDPOINT}/memory/{mid}",
+            data=payload,
+            method="PATCH",
+            headers={"Authorization": f"Bearer {_API_KEY}", "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(patch, timeout=5) as r:
+            r.read()
+        _dbg(f"INVALIDATE id={mid} old={old_text[:60]}")
+        return True
+    return False
+
+
 def _store_automem(content: str, target: str) -> bool:
     if not content or not _API_KEY:
         return False
@@ -197,6 +246,7 @@ def _store_automem(content: str, target: str) -> bool:
         "content": content,
         "tags": _BRIDGE_TAGS + ([target] if target == "user" else []),
         "type": "Pattern" if target == "memory" else "Preference",
+        "importance": _IMPORTANCE.get(target, 0.6),
     }).encode("utf-8")
     req = urllib.request.Request(
         f"{_ENDPOINT}/memory",
@@ -236,7 +286,12 @@ def register(ctx) -> None:
         try:
             ops = _extract_memory_contents(review_messages)
             stored = failed = 0
-            for content, target in ops:
+            for content, target, old_text in ops:
+                if old_text and not _OBSERVE_ONLY:
+                    try:
+                        _invalidate(old_text)
+                    except Exception as exc:
+                        _dbg(f"INVALIDATE error: {exc}")
                 if _OBSERVE_ONLY:
                     _dbg(f"OBSERVE target={target} content={content[:160]}")
                     stored += 1
